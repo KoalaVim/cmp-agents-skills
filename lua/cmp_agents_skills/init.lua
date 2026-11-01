@@ -11,6 +11,16 @@ local defaults = {
 		home .. "/.cursor/skills-cursor",
 		home .. "/.cursor/skills",
 	},
+	-- Command directories (each *.md file is a command, name derived from its path).
+	-- Subdirectories are namespaced with ":" (e.g. opsx/apply.md -> opsx:apply).
+	command_dirs = {
+		".claude/commands",
+		".cursor/commands",
+	},
+	absolute_command_dirs = {
+		home .. "/.claude/commands",
+		home .. "/.cursor/commands",
+	},
 	roots = nil, -- list of root paths to scan, nil = auto-detect via git
 	trigger = "/",
 	fuzzy_backend = nil,
@@ -103,6 +113,31 @@ function source:_scan()
 		end
 	end
 
+	local function read_file(path)
+		local fd = vim.loop.fs_open(path, "r", 438)
+		if not fd then
+			return nil
+		end
+		local stat = vim.loop.fs_fstat(fd)
+		local content = stat and vim.loop.fs_read(fd, stat.size, 0)
+		vim.loop.fs_close(fd)
+		return content
+	end
+
+	local function add(name, desc, path, dir_label)
+		if seen[name] then
+			return
+		end
+		seen[name] = true
+		self.skills[#self.skills + 1] = {
+			name = name,
+			description = desc or "",
+			path = path,
+			dir = dir_label,
+		}
+		self.skill_names[#self.skill_names + 1] = name
+	end
+
 	local function scan_dir(skills_dir, dir_label)
 		local handle = vim.loop.fs_scandir(skills_dir)
 		if not handle then
@@ -113,25 +148,41 @@ function source:_scan()
 			if not entry_name then
 				break
 			end
-			if entry_type == "directory" and not seen[entry_name] then
+			if entry_type == "directory" or entry_type == "link" then
 				local skill_file = skills_dir .. "/" .. entry_name .. "/SKILL.md"
-				local fd = vim.loop.fs_open(skill_file, "r", 438)
-				if fd then
-					local stat = vim.loop.fs_fstat(fd)
-					local content = vim.loop.fs_read(fd, stat.size, 0)
-					vim.loop.fs_close(fd)
-
+				local content = read_file(skill_file)
+				if content then
 					local name, desc = parse_frontmatter(content)
-					name = name or entry_name
+					add(name or entry_name, desc, skill_file, dir_label)
+				end
+			end
+		end
+	end
 
-					seen[name] = true
-					self.skills[#self.skills + 1] = {
-						name = name,
-						description = desc or "",
-						path = skill_file,
-						dir = dir_label,
-					}
-					self.skill_names[#self.skill_names + 1] = name
+	-- Commands: the command name comes from the file path, not the frontmatter
+	-- (Claude's `name:` is a display title, Cursor's may carry a leading "/").
+	local function scan_commands(dir, dir_label, prefix)
+		local handle = vim.loop.fs_scandir(dir)
+		if not handle then
+			return
+		end
+		while true do
+			local entry_name, entry_type = vim.loop.fs_scandir_next(handle)
+			if not entry_name then
+				break
+			end
+			local path = dir .. "/" .. entry_name
+			if entry_type == "link" then
+				local stat = vim.loop.fs_stat(path)
+				entry_type = stat and stat.type or entry_type
+			end
+			if entry_type == "directory" then
+				scan_commands(path, dir_label, prefix .. entry_name .. ":")
+			elseif entry_type == "file" and entry_name:match("%.md$") then
+				local content = read_file(path)
+				if content then
+					local _, desc = parse_frontmatter(content)
+					add(prefix .. entry_name:gsub("%.md$", ""), desc, path, dir_label)
 				end
 			end
 		end
@@ -146,6 +197,16 @@ function source:_scan()
 	for _, abs_dir in ipairs(self.opts.absolute_dirs) do
 		scan_dir(abs_dir, abs_dir)
 	end
+
+	for _, root in ipairs(roots) do
+		for _, dir in ipairs(self.opts.command_dirs) do
+			scan_commands(root .. "/" .. dir, dir, "")
+		end
+	end
+
+	for _, abs_dir in ipairs(self.opts.absolute_command_dirs) do
+		scan_commands(abs_dir, abs_dir, "")
+	end
 end
 
 function source:get_trigger_characters()
@@ -154,14 +215,14 @@ end
 
 function source:get_keyword_pattern()
 	local t = vim.pesc(self.opts.trigger)
-	return t .. [[[[:keyword:]-]*]]
+	return t .. [[[[:keyword:]:-]*]]
 end
 
 function source:complete(params, callback)
 	local before = params.context.cursor_before_line
 	local trigger = self.opts.trigger
 
-	local trigger_pos = before:find(vim.pesc(trigger) .. "[%w_-]*$")
+	local trigger_pos = before:find(vim.pesc(trigger) .. "[%w_:-]*$")
 	if not trigger_pos or (trigger_pos > 1 and not before:sub(trigger_pos - 1, trigger_pos - 1):match("%s")) then
 		callback({ items = {}, isIncomplete = false })
 		return
