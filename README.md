@@ -28,6 +28,10 @@ require('cmp').setup({
 
 **Note:** the source name is `agents_skills` in cmp's config.
 
+Discovery runs asynchronously, including Git root lookup and filesystem reads.
+Completion requests during the initial scan receive results when discovery finishes.
+Rescans retain the previous results until the new scan completes; the latest rescan wins.
+
 ## Configuration
 
 Pass options via `require('cmp_agents_skills').rescan()`:

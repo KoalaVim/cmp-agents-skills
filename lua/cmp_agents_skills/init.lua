@@ -98,114 +98,180 @@ local function parse_frontmatter(content)
 	return name, desc
 end
 
+-- Resume filesystem work on the main loop so publishing results and invoking
+-- completion callbacks remain safe for Neovim APIs.
+local function await_fs(method, ...)
+	local thread = coroutine.running()
+	local args = { ... }
+	args[#args + 1] = vim.schedule_wrap(function(err, result)
+		local ok, failure = coroutine.resume(thread, err, result)
+		if not ok then
+			error(failure)
+		end
+	end)
+	vim.loop[method](unpack(args))
+	return coroutine.yield()
+end
+
 function source:_scan()
-	local seen = {}
-	self.skills = {}
-	self.skill_names = {}
-
-	local roots = self.opts.roots
-	if not roots then
-		local git_root = vim.fn.systemlist("git rev-parse --show-toplevel")[1]
-		if vim.v.shell_error == 0 and git_root and #git_root > 0 then
-			roots = { git_root }
-		else
-			roots = { vim.fn.getcwd() }
+	self._scan_id = (self._scan_id or 0) + 1
+	local scan_id = self._scan_id
+	local opts = vim.deepcopy(self.opts)
+	local cwd = vim.fn.getcwd()
+	-- Resolve configured relative paths before yielding: a later :cd must not
+	-- change which directories this discovery request reads.
+	if opts.roots then
+		for i, root in ipairs(opts.roots) do
+			opts.roots[i] = vim.fn.fnamemodify(root, ":p")
 		end
 	end
-
-	local function read_file(path)
-		local fd = vim.loop.fs_open(path, "r", 438)
-		if not fd then
-			return nil
+	for _, key in ipairs({ "absolute_dirs", "absolute_command_dirs" }) do
+		for i, dir in ipairs(opts[key]) do
+			opts[key][i] = vim.fn.fnamemodify(dir, ":p")
 		end
-		local stat = vim.loop.fs_fstat(fd)
-		local content = stat and vim.loop.fs_read(fd, stat.size, 0)
-		vim.loop.fs_close(fd)
-		return content
 	end
+	self._scanning = true
+	self._scan_waiters = self._scan_waiters or {}
 
-	local function add(name, desc, path, dir_label)
-		if seen[name] then
+	local function scan(roots)
+		if scan_id ~= self._scan_id then
 			return
 		end
-		seen[name] = true
-		self.skills[#self.skills + 1] = {
-			name = name,
-			description = desc or "",
-			path = path,
-			dir = dir_label,
-		}
-		self.skill_names[#self.skill_names + 1] = name
-	end
-
-	local function scan_dir(skills_dir, dir_label)
-		local handle = vim.loop.fs_scandir(skills_dir)
-		if not handle then
-			return
-		end
-		while true do
-			local entry_name, entry_type = vim.loop.fs_scandir_next(handle)
-			if not entry_name then
-				break
+		coroutine.wrap(function()
+			local seen, skills, names = {}, {}, {}
+			local function superseded()
+				return scan_id ~= self._scan_id
 			end
-			if entry_type == "directory" or entry_type == "link" then
-				local skill_file = skills_dir .. "/" .. entry_name .. "/SKILL.md"
-				local content = read_file(skill_file)
-				if content then
-					local name, desc = parse_frontmatter(content)
-					add(name or entry_name, desc, skill_file, dir_label)
+
+			local function read_file(path)
+				local _, fd = await_fs("fs_open", path, "r", 438)
+				if not fd then
+					return nil
+				end
+				local _, stat = await_fs("fs_fstat", fd)
+				local content
+				if stat and stat.type == "file" then
+					local err, data = await_fs("fs_read", fd, stat.size, 0)
+					if not err then
+						content = data
+					end
+				end
+				await_fs("fs_close", fd)
+				return content
+			end
+
+			local function add(name, desc, path, dir_label)
+				if seen[name] then
+					return
+				end
+				seen[name] = true
+				skills[#skills + 1] = {
+					name = name,
+					description = desc or "",
+					path = path,
+					dir = dir_label,
+				}
+				names[#names + 1] = name
+			end
+
+			local function scan_dir(skills_dir, dir_label)
+				local _, handle = await_fs("fs_scandir", skills_dir)
+				if not handle then
+					return
+				end
+				while true do
+					local entry_name, entry_type = vim.loop.fs_scandir_next(handle)
+					if not entry_name or superseded() then
+						break
+					end
+					if entry_type == "directory" or entry_type == "link" then
+						local skill_file = skills_dir .. "/" .. entry_name .. "/SKILL.md"
+						local content = read_file(skill_file)
+						if content then
+							local name, desc = parse_frontmatter(content)
+							add(name or entry_name, desc, skill_file, dir_label)
+						end
+					end
 				end
 			end
-		end
-	end
 
-	-- Commands: the command name comes from the file path, not the frontmatter
-	-- (Claude's `name:` is a display title, Cursor's may carry a leading "/").
-	local function scan_commands(dir, dir_label, prefix)
-		local handle = vim.loop.fs_scandir(dir)
-		if not handle then
-			return
-		end
-		while true do
-			local entry_name, entry_type = vim.loop.fs_scandir_next(handle)
-			if not entry_name then
-				break
-			end
-			local path = dir .. "/" .. entry_name
-			if entry_type == "link" then
-				local stat = vim.loop.fs_stat(path)
-				entry_type = stat and stat.type or entry_type
-			end
-			if entry_type == "directory" then
-				scan_commands(path, dir_label, prefix .. entry_name .. ":")
-			elseif entry_type == "file" and entry_name:match("%.md$") then
-				local content = read_file(path)
-				if content then
-					local _, desc = parse_frontmatter(content)
-					add(prefix .. entry_name:gsub("%.md$", ""), desc, path, dir_label)
+			-- Commands: the command name comes from the file path, not the frontmatter
+			-- (Claude's `name:` is a display title, Cursor's may carry a leading "/").
+			local function scan_commands(dir, dir_label, prefix)
+				local _, handle = await_fs("fs_scandir", dir)
+				if not handle then
+					return
+				end
+				while true do
+					local entry_name, entry_type = vim.loop.fs_scandir_next(handle)
+					if not entry_name or superseded() then
+						break
+					end
+					local path = dir .. "/" .. entry_name
+					if entry_type == "link" then
+						local _, stat = await_fs("fs_stat", path)
+						entry_type = stat and stat.type or entry_type
+					end
+					if entry_type == "directory" then
+						scan_commands(path, dir_label, prefix .. entry_name .. ":")
+					elseif entry_type == "file" and entry_name:match("%.md$") then
+						local content = read_file(path)
+						if content then
+							local _, desc = parse_frontmatter(content)
+							add(prefix .. entry_name:gsub("%.md$", ""), desc, path, dir_label)
+						end
+					end
 				end
 			end
+
+			for _, root in ipairs(roots) do
+				for _, dir in ipairs(opts.dirs) do
+					scan_dir(root .. "/" .. dir, dir)
+				end
+			end
+			for _, dir in ipairs(opts.absolute_dirs) do
+				scan_dir(dir, dir)
+			end
+			for _, root in ipairs(roots) do
+				for _, dir in ipairs(opts.command_dirs) do
+					scan_commands(root .. "/" .. dir, dir, "")
+				end
+			end
+			for _, dir in ipairs(opts.absolute_command_dirs) do
+				scan_commands(dir, dir, "")
+			end
+			if superseded() then
+				return
+			end
+			-- Publish a complete snapshot; keep the previous results usable during
+			-- rescans and ignore results from superseded discovery requests.
+			self.skills, self.skill_names = skills, names
+			self._scanning = false
+			local waiters = self._scan_waiters
+			self._scan_waiters = {}
+			for _, waiter in ipairs(waiters) do
+				waiter()
+			end
+		end)()
+	end
+
+	if opts.roots then
+		scan(opts.roots)
+	else
+		-- Use an argument list: no shell startup or synchronous Git wait.
+		local ok = pcall(vim.system, { "git", "rev-parse", "--show-toplevel" }, {
+			cwd = cwd,
+			text = true,
+			timeout = 2000,
+		}, vim.schedule_wrap(function(result)
+			local root = result.code == 0 and (result.stdout or ""):match("([^\r\n]+)")
+			scan({ root or cwd })
+		end))
+		if not ok then
+			vim.schedule(function()
+				scan({ cwd })
+			end)
 		end
-	end
-
-	for _, root in ipairs(roots) do
-		for _, dir in ipairs(self.opts.dirs) do
-			scan_dir(root .. "/" .. dir, dir)
-		end
-	end
-
-	for _, abs_dir in ipairs(self.opts.absolute_dirs) do
-		scan_dir(abs_dir, abs_dir)
-	end
-
-	for _, root in ipairs(roots) do
-		for _, dir in ipairs(self.opts.command_dirs) do
-			scan_commands(root .. "/" .. dir, dir, "")
-		end
-	end
-
-	for _, abs_dir in ipairs(self.opts.absolute_command_dirs) do
-		scan_commands(abs_dir, abs_dir, "")
 	end
 end
 
@@ -228,6 +294,13 @@ function source:complete(params, callback)
 		return
 	end
 	local pattern = before:sub(trigger_pos + #trigger)
+
+	if #self.skill_names == 0 and self._scanning then
+		self._scan_waiters[#self._scan_waiters + 1] = function()
+			self:complete(params, callback)
+		end
+		return
+	end
 
 	if #self.skill_names == 0 then
 		callback({ items = {}, isIncomplete = false })
